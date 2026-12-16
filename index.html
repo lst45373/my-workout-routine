@@ -822,11 +822,14 @@
             }
         }
 
-        const requiredSets = 4;
+        // 증량: 실제로 수행한 세트 전부(최소 3세트)가 상한 반복수 + 같은 무게 이상일 때만.
+        // 세트 수(3 or 4)는 볼륨 문제라 무게 판정에서 뺀다. 실측상 3세트 세션이 59%라
+        // '4세트 필수'였을 때는 15,15,15를 4~5세션 연속 채우고도 증량이 막혔다.
+        const requiredSets = 3;
         let success = false;
         if (lastRec.sets.length >= requiredSets) {
             success = true;
-            for (let i = 0; i < requiredSets; i++) {
+            for (let i = 0; i < lastRec.sets.length; i++) {
                 const s = lastRec.sets[i];
                 const reps = Number(s.r) || 0;
                 const weight = Number(s.w) || 0;
