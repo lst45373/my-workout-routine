@@ -24,6 +24,8 @@
         header { padding-top: env(safe-area-inset-top); }
         #timer-banner { padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
         @media screen and (max-width: 640px) { input, textarea, select { font-size: 16px !important; } }
+        /* body의 select-none이 입력칸까지 상속되면 iOS에서 커서·스크롤이 불안정해진다 */
+        input, textarea { -webkit-user-select: text; user-select: text; }
     </style>
 </head>
 <body class="bg-slate-50 text-slate-800 select-none overflow-x-hidden">
@@ -479,6 +481,59 @@
         }
     });
 
+    // ── iOS 홈 화면 앱 스크롤 튐 방지 ──────────────────────────────────
+    // 키보드가 열리고 닫힐 때 iOS가 사용자 조작 없이 페이지를 맨 위로 보내는 경우가 있다.
+    // 손가락이 화면에 닿아 있지 않은 상태에서 한 번에 맨 위로 '순간이동'하면 직전 위치로 되돌린다.
+    let intentionalTopAt = 0; // 요일·주차 전환처럼 일부러 맨 위로 올리는 경우는 되돌리지 않는다
+    (function guardScrollJump() {
+        let touching = false, lastY = window.scrollY, lastInputAt = 0;
+        let keyY = 0, lastKeyAt = 0; // 키보드로 입력·삭제하기 직전의 스크롤 위치
+        const markInput = () => { lastInputAt = Date.now(); };
+        document.addEventListener('touchstart', () => { touching = true; }, { passive: true });
+        document.addEventListener('touchend', () => { touching = false; lastY = window.scrollY; }, { passive: true });
+        document.addEventListener('touchcancel', () => { touching = false; }, { passive: true });
+        document.addEventListener('focusin', markInput);
+        // 숫자를 입력하거나 지울 때 iOS가 화면을 엉뚱한 곳으로 옮기는 경우 대비
+        const markKey = e => {
+            if (!e.target || e.target.tagName !== 'INPUT') return;
+            if (Date.now() - lastKeyAt > 600) keyY = window.scrollY;
+            lastKeyAt = Date.now();
+            markInput();
+        };
+        document.addEventListener('keydown', markKey, true);
+        document.addEventListener('beforeinput', markKey, true);
+        document.addEventListener('input', e => { if (e.target && e.target.tagName === 'INPUT') { lastKeyAt = Date.now(); markInput(); } }, true);
+        document.addEventListener('focusout', e => {
+            markInput();
+            if (e.target && e.target.tagName === 'INPUT') {
+                const y = window.scrollY;
+                // 키보드가 내려간 뒤 iOS가 레이아웃을 어긋나게 남기는 경우를 바로잡는다
+                setTimeout(() => {
+                    if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+                    if (Date.now() - intentionalTopAt < 1000) return;
+                    if (window.scrollY < 10 && y > 100) window.scrollTo(0, y);
+                    else window.scrollTo(0, window.scrollY);
+                }, 120);
+            }
+        });
+        window.addEventListener('scroll', () => {
+            const y = window.scrollY;
+            const recentInput = Date.now() - lastInputAt < 1500;
+            const modalOpen = document.querySelector('#custom-modal:not(.invisible), #history-modal:not(.invisible), #guide-modal:not(.invisible)');
+            const intentional = Date.now() - intentionalTopAt < 1000;
+            // 입력·삭제 직후 손대지 않았는데 화면이 크게 움직이면 직전 위치로 되돌린다
+            if (!touching && !intentional && Date.now() - lastKeyAt < 600 && Math.abs(y - keyY) > 80) {
+                window.scrollTo(0, keyY);
+                return;
+            }
+            if (!touching && !modalOpen && !intentional && recentInput && lastY > 150 && y < 10) {
+                window.scrollTo(0, lastY);
+                return;
+            }
+            lastY = y;
+        }, { passive: true });
+    })();
+
     function initFeatures() {
         initAudio();
         acquireWakeLock();
@@ -920,8 +975,13 @@
             const weekNum = index + 1;
             const isActive = weekNum === state.week;
             btn.className = `flex-shrink-0 w-12 h-12 rounded-xl flex items-center justify-center font-bold text-sm transition-all duration-300 ${isActive ? 'bg-blue-600 text-white shadow-md shadow-blue-200 scale-105' : 'bg-white text-slate-400 border border-slate-100 hover:bg-slate-50'}`;
-            if (isActive) btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
         });
+        // scrollIntoView는 iOS에서 sticky 헤더 안 요소에 쓰면 페이지 전체를 위로 끌어올린다 → 가로 스크롤러만 직접 이동
+        const active = el.children[state.week - 1];
+        if (active) {
+            const left = active.offsetLeft - (el.clientWidth - active.offsetWidth) / 2;
+            el.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+        }
     }
     
     function scrollWeeks(direction) {
@@ -1408,6 +1468,8 @@
         });
 
         const listEl = document.getElementById('exercise-list');
+        // 다시 그리는 동안 높이가 0으로 줄면 스크롤이 맨 위로 밀린다 → 기존 높이를 잠시 유지
+        if (preserveScroll) listEl.style.minHeight = listEl.offsetHeight + 'px';
         listEl.innerHTML = '';
         
         const routineList = getRoutineList(type, state.day);
@@ -1451,7 +1513,7 @@
             </div>`;
             wrap.innerHTML = rows;
             listEl.appendChild(wrap);
-            if (preserveScroll) setTimeout(() => { if (mainContent) mainContent.scrollTop = mainScroll; window.scrollTo(0, winScroll); }, 0);
+            if (preserveScroll) restoreScroll(listEl, mainContent, mainScroll, winScroll);
             return;
         }
 
@@ -1525,14 +1587,21 @@
         });
 
         if (preserveScroll) {
-            setTimeout(() => {
-                if (mainContent) mainContent.scrollTop = mainScroll;
-                window.scrollTo(0, winScroll);
-            }, 0);
+            restoreScroll(listEl, mainContent, mainScroll, winScroll);
         } else {
+            intentionalTopAt = Date.now();
             if (mainContent) mainContent.scrollTop = 0;
             window.scrollTo(0, 0);
         }
+    }
+
+    function restoreScroll(listEl, mainContent, mainScroll, winScroll) {
+        const apply = () => {
+            if (mainContent) mainContent.scrollTop = mainScroll;
+            window.scrollTo(0, winScroll);
+        };
+        apply(); // 같은 프레임에서 즉시 복원 (화면 깜빡임 방지)
+        requestAnimationFrame(() => { apply(); listEl.style.minHeight = ''; });
     }
 
     function updateGoal(tplId) {
