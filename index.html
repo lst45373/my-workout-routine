@@ -429,10 +429,46 @@
         }
     }
 
+    // iOS 오디오 주의점
+    // · 다른 앱/화면에 다녀오면 컨텍스트가 'suspended'가 아니라 'interrupted' 상태가 될 수 있다.
+    // · 멈춘 오디오는 사용자 터치 안에서만 다시 켤 수 있다. 터치 없이 resume()하면 조용히 무시된다.
+    // → 터치할 때마다 상태를 확인해 되살리고, 안 살아나면 컨텍스트를 새로 만든다.
+    let audioStuck = false; // 이전 resume 시도가 실패했는지
     function initAudio() {
-        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (audioCtx && audioCtx.state !== 'running' && (audioCtx.state === 'interrupted' || audioCtx.state === 'closed' || audioStuck)) {
+            try { if (audioCtx.state !== 'closed') audioCtx.close(); } catch (e) {}
+            audioCtx = null;
+        }
+        if (!audioCtx) audioCtx = new AC();
+        audioStuck = false;
+        if (audioCtx.state !== 'running') {
+            const ctx = audioCtx;
+            ctx.resume().then(updateAudioHint).catch(() => {});
+            setTimeout(() => { if (audioCtx === ctx && ctx.state !== 'running') audioStuck = true; }, 400);
+        }
+        // 터치 안에서 무음 한 번 재생 → iOS 오디오 잠금 해제
+        try {
+            const src = audioCtx.createBufferSource();
+            src.buffer = audioCtx.createBuffer(1, 1, 22050);
+            src.connect(audioCtx.destination);
+            src.start(0);
+        } catch (e) {}
+        updateAudioHint();
     }
+    function audioReady() { return !!audioCtx && audioCtx.state === 'running'; }
+    // 타이머가 도는데 소리가 꺼져 있으면 배너에 안내 표시
+    let timerStatusText = 'Resting';
+    function updateAudioHint() {
+        const statusEl = document.getElementById('timer-status-text');
+        if (!statusEl || !targetEndTime) return;
+        statusEl.textContent = audioReady() ? timerStatusText : `${timerStatusText} · 🔇 화면을 한 번 터치하면 알람이 켜져요`;
+    }
+    // 터치할 때마다(첫 터치만이 아니라) 오디오 상태를 점검한다
+    ['touchend', 'click'].forEach(ev => document.addEventListener(ev, () => {
+        if (audioCtx && !audioReady()) initAudio();
+    }, { passive: true, capture: true }));
 
     function playBeep(startTime, frequency, type, duration) {
         if (!audioCtx) return;
@@ -452,13 +488,19 @@
     }
 
     function playAlarmSequence() {
-        if (!audioCtx) initAudio();
-        // 백그라운드 복귀 시 오디오 컨텍스트가 멈춰있을 수 있으므로 강제 재개
-        if (audioCtx.state === 'suspended') {
-            audioCtx.resume();
+        if (navigator.vibrate) {
+            navigator.vibrate([100, 100, 100, 100, 100, 300, 100, 100, 100, 100, 100]);
         }
-
-        const now = audioCtx.currentTime;
+        if (!audioCtx) return;
+        if (!audioReady()) {
+            // 재개를 기다렸다가 울린다. 멈춘 시간 기준으로 예약하면 소리가 사라진다.
+            audioCtx.resume().then(() => { if (audioReady()) scheduleAlarmBeeps(); }).catch(() => {});
+            return;
+        }
+        scheduleAlarmBeeps();
+    }
+    function scheduleAlarmBeeps() {
+        const now = audioCtx.currentTime + 0.05;
         // 명확한 디지털 알람 소리 (뚜-뚜-뚜  뚜-뚜-뚜)
         playBeep(now, 1200, 'square', 0.12);
         playBeep(now + 0.2, 1200, 'square', 0.12);
@@ -467,17 +509,15 @@
         playBeep(now + 0.8, 1200, 'square', 0.12);
         playBeep(now + 1.0, 1200, 'square', 0.12);
         playBeep(now + 1.2, 1200, 'square', 0.12);
-
-        if (navigator.vibrate) {
-            navigator.vibrate([100, 100, 100, 100, 100, 300, 100, 100, 100, 100, 100]);
-        }
     }
 
     document.addEventListener('visibilitychange', async () => {
         if (document.visibilityState === 'visible') {
             if (wakeLock !== null) await acquireWakeLock();
-            if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+            if (audioCtx && !audioReady()) audioCtx.resume().catch(() => {});
             if (timerInt) checkTimer(); // 화면으로 돌아오면 즉시 시간 재계산
+            // 복귀 직후 오디오가 안 살아났으면 터치 안내를 띄운다
+            setTimeout(updateAudioHint, 500);
         }
     });
 
@@ -1944,7 +1984,8 @@
         const timerEl = document.getElementById('timer-display');
         const statusEl = document.getElementById('timer-status-text');
         
-        statusEl.textContent = reason ? `Resting · ${reason}` : "Resting";
+        timerStatusText = reason ? `Resting · ${reason}` : "Resting";
+        statusEl.textContent = timerStatusText;
         statusEl.className = "timer-status-label text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-0.5";
         timerEl.classList.remove('timer-flash');
         banner.classList.remove('hide');
